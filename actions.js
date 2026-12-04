@@ -9,6 +9,8 @@
     STREAK_STEP_BONUS: 25,
     MAX_STREAK_BONUS: 125,
     RING_CIRCUMFERENCE: 2 * Math.PI * 24,
+    SOUND_STORAGE_KEY: 'bba_sound_enabled',
+    VICTORY_THRESHOLD: 0.65,
   };
 
   const MODE_META = {
@@ -369,6 +371,23 @@
     ],
   };
 
+  function readSoundPreference() {
+    try {
+      const saved = window.localStorage.getItem(CONFIG.SOUND_STORAGE_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  }
+
+  function saveSoundPreference(enabled) {
+    try {
+      window.localStorage.setItem(CONFIG.SOUND_STORAGE_KEY, String(enabled));
+    } catch {
+      // Ignorar si localStorage no está disponible
+    }
+  }
+
   const state = {
     mode: 'en-es',
     deck: [],
@@ -381,9 +400,15 @@
     timeLeft: CONFIG.TIME_LIMIT,
     timerId: null,
     locked: false,
+    soundEnabled: readSoundPreference(),
   };
 
   const elements = {
+    soundToggleBtn: document.getElementById('sound-toggle-btn'),
+    soundIconOn: document.getElementById('sound-icon-on'),
+    soundIconOff: document.getElementById('sound-icon-off'),
+    soundToggleLabel: document.getElementById('sound-toggle-label'),
+
     startScreen: document.getElementById('start-screen'),
     quizScreen: document.getElementById('quiz-screen'),
     resultScreen: document.getElementById('result-screen'),
@@ -424,6 +449,177 @@
     restartBtn: document.getElementById('restart-btn'),
     changeModeBtn: document.getElementById('change-mode-btn'),
   };
+
+  const SoundEngine = (() => {
+    let audioCtx = null;
+
+    function ensureContext() {
+      if (typeof window === 'undefined') return null;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+
+      if (!audioCtx) {
+        audioCtx = new AudioCtx();
+      }
+      if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+        audioCtx.resume().catch(() => {});
+      }
+      return audioCtx;
+    }
+
+    function playTone({
+      frequency,
+      endFrequency = null,
+      duration = 0.16,
+      type = 'sine',
+      volume = 0.14,
+      delay = 0,
+      filterFreq = null,
+    }) {
+      if (!state.soundEnabled) return;
+      const ctx = ensureContext();
+      if (!ctx) return;
+
+      const startTime = ctx.currentTime + delay;
+      const endTime = startTime + duration;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+
+      osc.type = type;
+      osc.frequency.setValueAtTime(frequency, startTime);
+      if (endFrequency !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFrequency), endTime);
+      }
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(volume, startTime + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, endTime);
+
+      if (filterFreq !== null && typeof ctx.createBiquadFilter === 'function') {
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(filterFreq, startTime);
+        osc.connect(filter);
+        filter.connect(gain);
+      } else {
+        osc.connect(gain);
+      }
+
+      gain.connect(ctx.destination);
+      osc.start(startTime);
+      osc.stop(endTime + 0.02);
+    }
+
+    function playCorrect(streak) {
+      playTone({ frequency: 523.25, duration: 0.12, type: 'triangle', volume: 0.13, delay: 0 });
+      playTone({ frequency: 659.25, duration: 0.14, type: 'triangle', volume: 0.14, delay: 0.07 });
+      playTone({ frequency: 783.99, duration: 0.22, type: 'sine', volume: 0.15, delay: 0.14 });
+      if (streak >= 3) {
+        playTone({ frequency: 1046.5, duration: 0.24, type: 'sine', volume: 0.1, delay: 0.2 });
+      }
+    }
+
+    function playIncorrect() {
+      playTone({
+        frequency: 233.08,
+        endFrequency: 146.83,
+        duration: 0.26,
+        type: 'sawtooth',
+        volume: 0.12,
+        delay: 0,
+        filterFreq: 680,
+      });
+      playTone({
+        frequency: 174.61,
+        endFrequency: 130.81,
+        duration: 0.22,
+        type: 'triangle',
+        volume: 0.1,
+        delay: 0.08,
+      });
+    }
+
+    function playTimeout() {
+      playTone({
+        frequency: 440,
+        duration: 0.12,
+        type: 'square',
+        volume: 0.09,
+        delay: 0,
+        filterFreq: 950,
+      });
+      playTone({
+        frequency: 311.13,
+        endFrequency: 261.63,
+        duration: 0.24,
+        type: 'square',
+        volume: 0.09,
+        delay: 0.15,
+        filterFreq: 850,
+      });
+    }
+
+    function playVictory() {
+      const notes = [
+        { frequency: 523.25, duration: 0.14, delay: 0 },
+        { frequency: 659.25, duration: 0.14, delay: 0.1 },
+        { frequency: 783.99, duration: 0.16, delay: 0.2 },
+        { frequency: 1046.5, duration: 0.42, delay: 0.31 },
+      ];
+      notes.forEach((note) => {
+        playTone({
+          frequency: note.frequency,
+          duration: note.duration,
+          type: 'triangle',
+          volume: 0.15,
+          delay: note.delay,
+        });
+      });
+      playTone({ frequency: 523.25, duration: 0.42, type: 'sine', volume: 0.09, delay: 0.31 });
+      playTone({ frequency: 783.99, duration: 0.42, type: 'sine', volume: 0.09, delay: 0.31 });
+    }
+
+    function playRoundEnd() {
+      playTone({ frequency: 392, duration: 0.16, type: 'sine', volume: 0.11, delay: 0 });
+      playTone({ frequency: 493.88, duration: 0.24, type: 'sine', volume: 0.11, delay: 0.12 });
+    }
+
+    function playTogglePing() {
+      playTone({ frequency: 659.25, duration: 0.09, type: 'sine', volume: 0.1, delay: 0 });
+    }
+
+    return {
+      ensureContext,
+      playCorrect,
+      playIncorrect,
+      playTimeout,
+      playVictory,
+      playRoundEnd,
+      playTogglePing,
+    };
+  })();
+
+  function updateSoundToggleUI() {
+    const enabled = state.soundEnabled;
+    const labelText = enabled ? 'Silenciar efectos de sonido' : 'Activar efectos de sonido';
+
+    elements.soundToggleBtn.classList.toggle('is-muted', !enabled);
+    elements.soundToggleBtn.setAttribute('aria-pressed', String(enabled));
+    elements.soundToggleBtn.setAttribute('aria-label', labelText);
+    elements.soundToggleBtn.setAttribute('title', labelText);
+    elements.soundIconOn.hidden = !enabled;
+    elements.soundIconOff.hidden = enabled;
+    elements.soundToggleLabel.textContent = enabled ? 'Sonido' : 'Silencio';
+  }
+
+  function toggleSound() {
+    state.soundEnabled = !state.soundEnabled;
+    saveSoundPreference(state.soundEnabled);
+    updateSoundToggleUI();
+    if (state.soundEnabled) {
+      SoundEngine.playTogglePing();
+    }
+  }
 
   function shuffleArray(items) {
     const copy = items.slice();
@@ -608,8 +804,10 @@
 
       earnedPoints = calculatePoints(state.timeLeft, state.streak);
       state.score += earnedPoints;
+      SoundEngine.playCorrect(state.streak);
     } else {
       state.streak = 0;
+      SoundEngine.playIncorrect();
     }
 
     updateHud();
@@ -625,6 +823,7 @@
     const question = state.deck[state.currentIndex];
     updateHud();
     lockAndHighlightOptions(question, null, false);
+    SoundEngine.playTimeout();
     showFeedback('timeout', 0, question.explanation);
   }
 
@@ -668,6 +867,12 @@
     elements.finalAcademic.textContent = `${state.categoryHits.academic} / 6`;
 
     switchScreen(elements.resultScreen);
+
+    if (state.correctCount / total >= CONFIG.VICTORY_THRESHOLD) {
+      SoundEngine.playVictory();
+    } else {
+      SoundEngine.playRoundEnd();
+    }
   }
 
   function advanceQuestion() {
@@ -681,6 +886,7 @@
 
   function startGame() {
     stopTimer();
+    SoundEngine.ensureContext();
     const sourceBank = QUESTION_BANK[state.mode] || QUESTION_BANK['en-es'];
 
     state.deck = shuffleArray(sourceBank).slice(0, CONFIG.TOTAL_QUESTIONS);
@@ -721,6 +927,9 @@
   }
 
   function init() {
+    updateSoundToggleUI();
+    elements.soundToggleBtn.addEventListener('click', toggleSound);
+
     elements.modeCards.forEach((card) => {
       card.addEventListener('click', () => selectMode(card.dataset.mode));
     });
